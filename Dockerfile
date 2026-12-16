@@ -1,13 +1,17 @@
-# فقط بخش دانلود
-python-telegram-bot[job-queue]>=21.0
-APScheduler>=3.10.0,<4
-yt-dlp[default]>=2024.1.0
-requests>=2.28.0
-Pillow>=10.0.0
-psutil>=5.9.0
-telethon>=1.34.0
-google-api-python-client>=2.100.0
-google-auth>=2.23.0
+FROM python:3.11-slim
 
-# اختیاری برای impersonate مرورگر
-# curl_cffi>=0.5.0
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ffmpeg ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+COPY main.py .
+
+EXPOSE 10000
+
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"]
