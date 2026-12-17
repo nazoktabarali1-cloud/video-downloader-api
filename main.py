@@ -1,23 +1,330 @@
+import asyncio
 import json
+import logging
+import mimetypes
 import os
 import re
 import shutil
+import signal
 import subprocess
-import tempfile
-import urllib.error
-import urllib.request
-from typing import Optional
-from urllib.parse import parse_qs, quote, urlparse
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote, unquote, urlparse
 
+import requests
 import yt_dlp
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
-from starlette.background import BackgroundTask
-from yt_dlp.utils import download_range_func
 
-app = FastAPI(title="Smart Video Downloader & Media Toolbox API v3")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("downloader_pro")
+
+# ====================== مسیرها و محدودیت‌های رم/دیسک ======================
+BASE_TMP = Path("/tmp/ali_dl_pro")
+TEMP_DIR = BASE_TMP / "temp"
+WORK_DIR = BASE_TMP / "work"
+ARIA2_DIR = BASE_TMP / "aria2"
+COOKIE_DIR = BASE_TMP / "cookies"
+
+for _d in (TEMP_DIR, WORK_DIR, ARIA2_DIR, COOKIE_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+TEMP_TTL = 1800          # ۳۰ دقیقه اعتبار فایل آماده
+MAX_TEMP_FILES = 12      # سقف فایل‌های آماده برای حفظ دیسک
+MAX_ACTIVE_JOBS = 3      # سقف دانلود هم‌زمان برای رم ۵۱۲ مگابایت Render
+ARIA2_PORT = 6800
+ARIA2_RPC_URL = f"http://127.0.0.1:{ARIA2_PORT}/jsonrpc"
+ARIA2_SECRET = uuid.uuid4().hex
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+
+ALLOWED_COOKIE_SITES = {"youtube", "instagram", "tiktok", "twitter", "generic"}
+
+TEMP_REGISTRY: dict[str, dict[str, Any]] = {}
+JOBS: dict[str, dict[str, Any]] = {}
+JOB_PROCS: dict[str, asyncio.subprocess.Process] = {}
+JOB_TASKS: dict[str, asyncio.Task] = {}
+ARIA2_PROC: Optional[subprocess.Popen] = None
+
+
+# ====================== توابع کمکی فرمت و حجم ======================
+def format_bytes(n: Optional[float]) -> str:
+    if not n or n <= 0:
+        return "0 B"
+    units = ["B", "KB", "MB", "GB", "TB"]
+    val = float(n)
+    idx = 0
+    while val >= 1024 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    return f"{val:.1f} {units[idx]}" if idx >= 2 else f"{val:.0f} {units[idx]}"
+
+
+def format_eta(sec: Optional[float]) -> str:
+    if sec is None or sec < 0 or sec > 86400 * 7:
+        return "--"
+    s = int(sec)
+    h, rem = divmod(s, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def format_duration(sec: Optional[float]) -> str:
+    if not sec or sec <= 0:
+        return "--:--"
+    return format_eta(sec)
+
+
+def parse_human_size(text: str) -> float:
+    m = re.match(r"^\s*([\d.]+)\s*([KMGTP]?i?B)\s*$", text.strip(), re.I)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {
+        "B": 1,
+        "KB": 1000, "KIB": 1024,
+        "MB": 1000**2, "MIB": 1024**2,
+        "GB": 1000**3, "GIB": 1024**3,
+        "TB": 1000**4, "TIB": 1024**4,
+    }.get(unit, 1)
+    return val * mult
+
+
+def parse_eta_str(text: str) -> Optional[int]:
+    if not text:
+        return None
+    total = 0
+    matched = False
+    for num, unit in re.findall(r"(\d+)([dhms])", text.lower()):
+        matched = True
+        total += int(num) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
+    return total if matched else None
+
+
+def safe_filename(name: str, fallback: str = "download.bin") -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', "_", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if not cleaned:
+        return fallback
+    if len(cleaned) > 120:
+        stem, ext = os.path.splitext(cleaned)
+        cleaned = stem[: 120 - len(ext)] + ext
+    return cleaned
+
+
+def validate_url(url: str) -> str:
+    u = (url or "").strip()
+    if not re.match(r"^https?://", u, re.I):
+        raise HTTPException(status_code=400, detail="لینک باید با http:// یا https:// شروع شود.")
+    return u
+
+
+def parse_time_to_seconds(t: str) -> Optional[float]:
+    t = (t or "").strip()
+    if not t:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", t):
+        return float(t)
+    parts = t.split(":")
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    raise HTTPException(status_code=400, detail=f"فرمت زمان نامعتبر است: {t} (مثال: 01:30)")
+
+
+# ====================== مدیریت سرویس aria2c RPC ======================
+def start_aria2_daemon() -> None:
+    global ARIA2_PROC
+    if ARIA2_PROC and ARIA2_PROC.poll() is None:
+        return
+    cmd = [
+        "aria2c",
+        "--enable-rpc",
+        "--rpc-listen-all=false",
+        f"--rpc-listen-port={ARIA2_PORT}",
+        f"--rpc-secret={ARIA2_SECRET}",
+        f"--dir={ARIA2_DIR}",
+        "--max-concurrent-downloads=2",
+        "--max-connection-per-server=8",
+        "--split=8",
+        "--min-split-size=1M",
+        "--continue=true",
+        "--file-allocation=none",
+        "--disk-cache=16M",
+        "--auto-file-renaming=true",
+        "--allow-overwrite=true",
+        f"--user-agent={USER_AGENT}",
+        "--quiet=true",
+    ]
+    ARIA2_PROC = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    logger.info("aria2c RPC daemon started (pid=%s)", ARIA2_PROC.pid)
+
+
+def stop_aria2_daemon() -> None:
+    global ARIA2_PROC
+    if ARIA2_PROC and ARIA2_PROC.poll() is None:
+        ARIA2_PROC.terminate()
+        try:
+            ARIA2_PROC.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            ARIA2_PROC.kill()
+    ARIA2_PROC = None
+
+
+def aria2_rpc_sync(method: str, params: Optional[list] = None) -> Any:
+    start_aria2_daemon()
+    payload = {
+        "jsonrpc": "2.0",
+        "id": uuid.uuid4().hex[:8],
+        "method": method,
+        "params": [f"token:{ARIA2_SECRET}"] + (params or []),
+    }
+    r = requests.post(ARIA2_RPC_URL, json=payload, timeout=10)
+    r.raise_for_status()
+    data = r.json()
+    if "error" in data:
+        raise RuntimeError(data["error"].get("message", "aria2 RPC error"))
+    return data.get("result")
+
+
+async def aria2_rpc(method: str, params: Optional[list] = None) -> Any:
+    return await asyncio.to_thread(aria2_rpc_sync, method, params)
+
+
+# ====================== مدیریت فایل‌های موقت و کوکی‌ها ======================
+def cleanup_temp() -> None:
+    now = time.time()
+    expired = [
+        tok for tok, meta in TEMP_REGISTRY.items()
+        if (now - meta["created_at"] > TEMP_TTL) or not os.path.isfile(meta["path"])
+    ]
+    for tok in expired:
+        meta = TEMP_REGISTRY.pop(tok, None)
+        if meta and os.path.exists(meta["path"]):
+            try:
+                os.remove(meta["path"])
+            except OSError:
+                pass
+
+    if len(TEMP_REGISTRY) > MAX_TEMP_FILES:
+        oldest = sorted(TEMP_REGISTRY.items(), key=lambda kv: kv[1]["created_at"])
+        for tok, meta in oldest[: len(TEMP_REGISTRY) - MAX_TEMP_FILES]:
+            TEMP_REGISTRY.pop(tok, None)
+            if os.path.exists(meta["path"]):
+                try:
+                    os.remove(meta["path"])
+                except OSError:
+                    pass
+
+
+def register_temp_file(src_path: Path, display_name: Optional[str] = None, move: bool = True) -> dict[str, Any]:
+    cleanup_temp()
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    final_name = safe_filename(display_name or src_path.name)
+    ext = Path(final_name).suffix or src_path.suffix or ".bin"
+    if not Path(final_name).suffix:
+        final_name += ext
+    token = uuid.uuid4().hex
+    dst_path = TEMP_DIR / f"{token}{ext}"
+    if move:
+        shutil.move(str(src_path), str(dst_path))
+    else:
+        shutil.copy2(str(src_path), str(dst_path))
+    size_bytes = dst_path.stat().st_size
+    mime = mimetypes.guess_type(final_name)[0] or "application/octet-stream"
+    TEMP_REGISTRY[token] = {
+        "path": str(dst_path),
+        "filename": final_name,
+        "media_type": mime,
+        "size_bytes": size_bytes,
+        "created_at": time.time(),
+    }
+    return {
+        "token": token,
+        "filename": final_name,
+        "mime_type": mime,
+        "size_bytes": size_bytes,
+        "size_text": format_bytes(size_bytes),
+        "download_path": f"/api/temp/{token}",
+        "preview_path": f"/api/temp/{token}?inline=1",
+    }
+
+
+def register_temp_bytes(data: bytes, filename: str, mime_type: Optional[str] = None) -> dict[str, Any]:
+    cleanup_temp()
+    TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    final_name = safe_filename(filename)
+    ext = Path(final_name).suffix or ".txt"
+    token = uuid.uuid4().hex
+    dst_path = TEMP_DIR / f"{token}{ext}"
+    dst_path.write_bytes(data)
+    mime = mime_type or mimetypes.guess_type(final_name)[0] or "application/octet-stream"
+    TEMP_REGISTRY[token] = {
+        "path": str(dst_path),
+        "filename": final_name,
+        "media_type": mime,
+        "size_bytes": len(data),
+        "created_at": time.time(),
+    }
+    return {
+        "token": token,
+        "filename": final_name,
+        "mime_type": mime,
+        "size_bytes": len(data),
+        "size_text": format_bytes(len(data)),
+        "download_path": f"/api/temp/{token}",
+        "preview_path": f"/api/temp/{token}?inline=1",
+    }
+
+
+def detect_cookie_site(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if any(k in host for k in ("youtube.com", "youtu.be", "music.youtube")):
+        return "youtube"
+    if "instagram.com" in host or "instagr.am" in host:
+        return "instagram"
+    if "tiktok.com" in host:
+        return "tiktok"
+    if "twitter.com" in host or "x.com" in host:
+        return "twitter"
+    return "generic"
+
+
+def get_cookie_file_for_url(url: str) -> Optional[str]:
+    site = detect_cookie_site(url)
+    for cand in (site, "generic"):
+        p = COOKIE_DIR / f"{cand}.txt"
+        if p.is_file() and p.stat().st_size > 10:
+            return str(p)
+    return None
+
+
+# ====================== Lifespan و اپلیکیشن FastAPI ======================
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    start_aria2_daemon()
+    await asyncio.sleep(0.4)
+    yield
+    for jid, proc in list(JOB_PROCS.items()):
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except Exception:
+            pass
+    stop_aria2_daemon()
+
+
+app = FastAPI(title="Ali Downloader Pro API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,1105 +334,1121 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-RUNTIME_COOKIE_PATH = "/tmp/runtime_cookies.txt"
-MAX_UPLOAD_BYTES = 60 * 1024 * 1024  # محدودیت ۶۰ مگابایت برای حفظ پایداری رم سرور رایگان
 
-
+# ====================== مدل‌های ورودی ======================
 class InfoRequest(BaseModel):
     url: str
 
 
-class CookiesRequest(BaseModel):
-    cookies: str = ""
-
-
-class TranscriptRequest(BaseModel):
+class JobStartRequest(BaseModel):
     url: str
-    lang: str = "fa"
+    mode: str = "video"          # video | audio | gif | direct
+    format_id: Optional[str] = None
+    quality: str = "720"         # best | 2160 | 1440 | 1080 | 720 | 480 | 360
+    use_aria2: bool = True
+    audio_format: str = "mp3"    # mp3 | m4a | opus
+    audio_bitrate: str = "192"   # 128 | 192 | 320
+    clip_start: Optional[str] = None
+    clip_end: Optional[str] = None
+    sponsorblock: bool = False
+    compress_crf: Optional[int] = None   # None | 24 | 28 | 32
+    mute_audio: bool = False
+    speed: float = 1.0                   # 0.5 .. 2.0
+    custom_filename: Optional[str] = None
+    title: Optional[str] = None
 
 
-class SummarizeRequest(BaseModel):
-    url: Optional[str] = None
-    text: Optional[str] = None
+class SubtitleRequest(BaseModel):
+    url: str
+    lang: str = "en"
+    api_key: Optional[str] = None
+    translate_to_fa: bool = False
+    raw_srt: Optional[str] = None
+
+
+class AIAnalyzeRequest(BaseModel):
+    url: str
     api_key: str
-    lang: str = "fa"
-    model: str = "gemini-2.5-flash"
+    task: str = "summary"        # summary | chapters | notes | transcript | qa
+    question: Optional[str] = None
+    history: list[dict[str, str]] = []
 
 
-def normalize_digits(text: str) -> str:
-    persian_to_en = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
-    return text.translate(persian_to_en)
-
-
-def parse_time_to_seconds(value: Optional[str]) -> Optional[float]:
-    if not value or not value.strip():
-        return None
-    cleaned = normalize_digits(value.strip())
-    if re.fullmatch(r"\d+(\.\d+)?", cleaned):
-        return float(cleaned)
-    parts = cleaned.split(":")
-    if len(parts) not in (2, 3):
-        raise ValueError("فرمت زمان نامعتبر است. مثال درست: 01:30 یا 00:01:30")
-    try:
-        nums = [float(p) for p in parts]
-    except ValueError:
-        raise ValueError("فرمت زمان باید عددی باشد (مثل 00:25).")
-    if len(nums) == 2:
-        return nums[0] * 60 + nums[1]
-    return nums[0] * 3600 + nums[1] * 60 + nums[2]
-
-
-def format_size(size_bytes: Optional[float]) -> Optional[str]:
-    if not size_bytes or size_bytes <= 0:
-        return None
-    size = float(size_bytes)
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
-            if unit in ("B", "KB"):
-                return f"{int(round(size))} {unit}"
-            return f"{size:.1f} {unit}"
-        size /= 1024
-    return None
-
-
-def estimate_fmt_size(fmt: dict, duration: float) -> Optional[float]:
-    size = fmt.get("filesize") or fmt.get("filesize_approx")
-    if size and size > 0:
-        return float(size)
-    bitrate = fmt.get("tbr") or fmt.get("vbr") or fmt.get("abr")
-    if bitrate and duration > 0:
-        return float(bitrate) * 1000.0 / 8.0 * duration
-    return None
-
-
-def get_cookies_text() -> tuple[Optional[str], str]:
-    if os.path.isfile(RUNTIME_COOKIE_PATH):
-        try:
-            with open(RUNTIME_COOKIE_PATH, "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                if content:
-                    return content, "runtime"
-        except OSError:
-            pass
-
-    env_cookies = os.environ.get("COOKIES_TXT", "").strip()
-    if env_cookies:
-        return env_cookies, "env"
-
-    if os.path.isfile("/app/cookies.txt"):
-        try:
-            with open("/app/cookies.txt", "r", encoding="utf-8") as f:
-                content = f.read().strip()
-                if content:
-                    return content, "file"
-        except OSError:
-            pass
-
-    return None, "none"
-
-
-def prepare_cookie_file(tmp_dir: str) -> Optional[str]:
-    content, _ = get_cookies_text()
-    if not content:
-        return None
-    cookie_path = os.path.join(tmp_dir, "cookies.txt")
-    with open(cookie_path, "w", encoding="utf-8") as f:
-        f.write(content)
-    return cookie_path
-
-
-def detect_platform(url: str, extractor: str = "") -> str:
-    combined = f"{extractor} {url}".lower()
-    if "youtube" in combined or "youtu.be" in combined:
-        return "youtube"
-    if "instagram" in combined:
-        return "instagram"
-    if "tiktok" in combined:
-        return "tiktok"
-    if "twitter" in combined or "x.com" in combined:
-        return "x"
-    if "aparat" in combined:
-        return "aparat"
-    return extractor.split(":")[0].lower() if extractor else "other"
-
-
-def is_explicit_playlist_url(url: str) -> bool:
-    parsed = urlparse(url)
-    qs = parse_qs(parsed.query)
-    path = parsed.path.lower()
-    if "/playlist" in path and "list" in qs:
-        return True
-    if "list" in qs and "v" not in qs and "youtu.be" not in parsed.netloc.lower():
-        return True
-    return False
-
-
-def extract_hashtags(info: dict) -> list[str]:
-    seen = set()
-    result = []
-    raw_tags = info.get("tags") or []
-    desc = info.get("description") or ""
-    desc_hashtags = re.findall(r"#[\w\u0600-\u06FF]+", desc)
-
-    for tag in list(desc_hashtags) + list(raw_tags):
-        clean = str(tag).strip()
-        if not clean:
-            continue
-        formatted = clean if clean.startswith("#") else f"#{clean.replace(' ', '_')}"
-        key = formatted.lower()
-        if key not in seen:
-            seen.add(key)
-            result.append(formatted)
-        if len(result) >= 25:
-            break
-    return result
-
-
-def build_attachment_headers(title: str, ext: str, fallback_base: str = "download") -> dict:
-    safe_title = re.sub(r'[\\/*?:"<>|\r\n]+', "", title).strip()[:75] or fallback_base
-    encoded_name = quote(f"{safe_title}{ext}")
-    return {
-        "Content-Disposition": (
-            f'attachment; filename="{fallback_base}{ext}"; '
-            f"filename*=UTF-8''{encoded_name}"
-        )
-    }
-
-
-def save_upload_file(upload_file: UploadFile, dest_path: str) -> None:
-    total = 0
-    with open(dest_path, "wb") as out:
-        while True:
-            chunk = upload_file.file.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_UPLOAD_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail="حجم فایل انتخابی نباید بیشتر از ۶۰ مگابایت باشد.",
-                )
-            out.write(chunk)
-
-
-def parse_subtitle_content(raw_text: str) -> tuple[list[dict], str]:
-    segments = []
-    blocks = re.split(r"\r?\n\r?\n+", raw_text.strip())
-    last_text = ""
-
-    time_pattern = re.compile(
-        r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,]\d{3}\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,]\d{3}"
-    )
-
-    for block in blocks:
-        lines = [line.strip() for line in block.splitlines() if line.strip()]
-        if not lines:
-            continue
-        if lines[0].startswith(("WEBVTT", "Kind:", "Language:", "NOTE")):
-            continue
-
-        time_label = None
-        text_lines = []
-        for line in lines:
-            m = time_pattern.search(line)
-            if m:
-                h = m.group(1)
-                mm = m.group(2)
-                ss = m.group(3)
-                time_label = f"{int(h):02d}:{mm}:{ss}" if h and int(h) > 0 else f"{mm}:{ss}"
-                continue
-            if re.fullmatch(r"\d+", line) and time_label is None:
-                continue
-            cleaned = re.sub(r"<[^>]+>", "", line)
-            cleaned = re.sub(r"&nbsp;", " ", cleaned)
-            cleaned = re.sub(r"\s+", " ", cleaned).strip()
-            if cleaned:
-                text_lines.append(cleaned)
-
-        if not time_label or not text_lines:
-            continue
-
-        text = " ".join(text_lines).strip()
-        if not text or text == last_text:
-            continue
-        if last_text and text.startswith(last_text):
-            diff = text[len(last_text):].strip()
-            if not diff:
-                continue
-            text = diff
-        last_text = text
-        segments.append({"time": time_label, "text": text})
-
-    full_text = "\n".join(seg["text"] for seg in segments)
-    return segments, full_text
-
-
-def fetch_transcript_internal(url: str, lang: str = "fa") -> dict:
-    tmp_dir = tempfile.mkdtemp(prefix="sub_")
-    try:
-        lang = (lang or "fa").strip().lower()
-        fallback_langs = []
-        for code in [lang, "fa", "en", "en-orig", "ar"]:
-            if code and code not in fallback_langs:
-                fallback_langs.append(code)
-
-        cookie_file = prepare_cookie_file(tmp_dir)
-        sub_file = None
-        chosen_lang = lang
-        video_title = "ویدیو"
-
-        for candidate in fallback_langs:
-            out_tmpl = os.path.join(tmp_dir, f"sub_{candidate}.%(ext)s")
-            opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "noplaylist": True,
-                "skip_download": True,
-                "writesubtitles": True,
-                "writeautomaticsub": True,
-                "subtitleslangs": [candidate],
-                "subtitlesformat": "vtt/srt/best",
-                "outtmpl": out_tmpl,
-            }
-            if cookie_file:
-                opts["cookiefile"] = cookie_file
-
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    if info:
-                        if "entries" in info and info["entries"]:
-                            info = info["entries"][0]
-                        video_title = info.get("title") or video_title
-            except Exception:
-                continue
-
-            found = [
-                os.path.join(tmp_dir, f)
-                for f in os.listdir(tmp_dir)
-                if f.startswith(f"sub_{candidate}.") and (f.endswith(".vtt") or f.endswith(".srt"))
-            ]
-            if found:
-                sub_file = found[0]
-                chosen_lang = candidate
-                break
-
-        if not sub_file:
-            raise HTTPException(
-                status_code=404,
-                detail="زیرنویس یا متن قابل استخراجی برای این ویدیو پیدا نشد.",
-            )
-
-        with open(sub_file, "r", encoding="utf-8", errors="ignore") as f:
-            raw = f.read()
-
-        segments, full_text = parse_subtitle_content(raw)
-        if not full_text.strip():
-            raise HTTPException(status_code=404, detail="متن زیرنویس این ویدیو خالی است.")
-
-        return {
-            "title": video_title,
-            "lang": chosen_lang,
-            "segments": segments[:1500],
-            "full_text": full_text,
-        }
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
-
+# ====================== سلامت و ابزارهای سیستمی ======================
 @app.api_route("/", methods=["GET", "HEAD"])
-def root_health():
-    content, source = get_cookies_text()
-    return {
-        "status": "ok",
-        "version": "3.0",
-        "message": "Video Downloader & Media Toolbox API v3 is running",
-        "cookies_configured": bool(content),
-        "cookies_source": source,
-    }
+def root():
+    return {"status": "ok", "service": "Ali Downloader Pro API"}
 
 
 @app.get("/api/health")
-def api_health():
-    content, source = get_cookies_text()
+async def health():
+    cleanup_temp()
+    aria2_ver = None
+    try:
+        res = await aria2_rpc("aria2.getVersion")
+        aria2_ver = res.get("version")
+    except Exception:
+        aria2_ver = None
+    active = sum(1 for j in JOBS.values() if j["status"] in ("queued", "starting", "downloading", "processing", "paused"))
     return {
         "status": "ok",
-        "version": "3.0",
-        "cookies_configured": bool(content),
-        "cookies_source": source,
+        "yt_dlp": getattr(yt_dlp.version, "__version__", "unknown"),
+        "aria2_ready": bool(aria2_ver),
+        "aria2_version": aria2_ver,
+        "ffmpeg_ready": bool(shutil.which("ffmpeg")),
+        "active_jobs": active,
+        "temp_files": len(TEMP_REGISTRY),
     }
 
 
-@app.post("/api/cookies")
-def save_cookies(req: CookiesRequest):
-    text = (req.cookies or "").strip()
-    if not text:
-        if os.path.exists(RUNTIME_COOKIE_PATH):
-            os.remove(RUNTIME_COOKIE_PATH)
-        content, source = get_cookies_text()
-        return {
-            "status": "cleared",
-            "cookies_configured": bool(content),
-            "cookies_source": source,
-        }
-
-    with open(RUNTIME_COOKIE_PATH, "w", encoding="utf-8") as f:
-        f.write(text)
-    return {
-        "status": "saved",
-        "cookies_configured": True,
-        "cookies_source": "runtime",
-    }
+@app.api_route("/api/temp/{token}", methods=["GET", "HEAD"])
+def get_temp_file(token: str, inline: bool = Query(False)):
+    cleanup_temp()
+    meta = TEMP_REGISTRY.get(token)
+    if not meta or not os.path.isfile(meta["path"]):
+        raise HTTPException(status_code=404, detail="فایل منقضی شده است؛ لطفاً دوباره دانلود کنید.")
+    disposition = "inline" if inline else "attachment"
+    ext = Path(meta["filename"]).suffix or ".bin"
+    encoded = quote(meta["filename"])
+    return FileResponse(
+        path=meta["path"],
+        media_type=meta["media_type"],
+        headers={
+            "Content-Disposition": f'{disposition}; filename="file{ext}"; filename*=UTF-8\'\'{encoded}',
+            "Accept-Ranges": "bytes",
+        },
+    )
 
 
-@app.get("/api/search")
-def search_youtube(
-    q: str = Query(..., min_length=1, description="عبارت جستجو"),
-    limit: int = Query(8, ge=1, le=15),
-):
-    tmp_dir = tempfile.mkdtemp(prefix="search_")
+@app.get("/api/proxy-image")
+async def proxy_image(url: str = Query(...), download: bool = Query(False)):
+    u = validate_url(url)
+    def _fetch():
+        r = requests.get(u, headers={"User-Agent": USER_AGENT}, timeout=15)
+        r.raise_for_status()
+        return r.content, r.headers.get("Content-Type", "image/jpeg")
     try:
-        opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "extract_flat": True,
-            "skip_download": True,
-        }
-        cookie_file = prepare_cookie_file(tmp_dir)
-        if cookie_file:
-            opts["cookiefile"] = cookie_file
-
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            data = ydl.extract_info(f"ytsearch{limit}:{q.strip()}", download=False)
-
-        results = []
-        for entry in (data or {}).get("entries") or []:
-            if not entry:
-                continue
-            vid_id = entry.get("id")
-            vid_url = entry.get("url") or (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else "")
-            if vid_url and not vid_url.startswith("http"):
-                vid_url = f"https://www.youtube.com/watch?v={vid_url}"
-
-            thumb = ""
-            thumbs = entry.get("thumbnails") or []
-            if thumbs:
-                thumb = thumbs[-1].get("url") or ""
-            elif vid_id:
-                thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
-
-            results.append({
-                "id": vid_id or "",
-                "title": entry.get("title") or "بدون عنوان",
-                "url": vid_url,
-                "thumbnail": thumb,
-                "duration": int(entry.get("duration") or 0),
-                "uploader": entry.get("uploader") or entry.get("channel") or "",
-                "view_count": entry.get("view_count"),
-            })
-
-        return {"query": q, "results": results}
+        content, ctype = await asyncio.to_thread(_fetch)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"خطا در جستجو: {str(e)}")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise HTTPException(status_code=502, detail=f"خطا در دریافت تصویر: {e}")
+    headers = {}
+    if download:
+        ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
+        headers["Content-Disposition"] = f'attachment; filename="thumbnail{ext}"'
+    return Response(content=content, media_type=ctype, headers=headers)
+
+
+# ====================== خزانه کوکی چندسایتی ======================
+@app.get("/api/cookies")
+def list_cookies():
+    out = {}
+    for site in sorted(ALLOWED_COOKIE_SITES):
+        p = COOKIE_DIR / f"{site}.txt"
+        if p.is_file():
+            st = p.stat()
+            lines = sum(1 for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip() and not ln.startswith("#"))
+            out[site] = {
+                "uploaded": True,
+                "size_text": format_bytes(st.st_size),
+                "entries": lines,
+                "updated_at": int(st.st_mtime),
+            }
+        else:
+            out[site] = {"uploaded": False, "size_text": "0 B", "entries": 0, "updated_at": None}
+    return {"cookies": out}
+
+
+@app.post("/api/cookies/upload")
+async def upload_cookie(
+    site: str = Form("youtube"),
+    cookie_text: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+):
+    s = (site or "youtube").strip().lower()
+    if s not in ALLOWED_COOKIE_SITES:
+        raise HTTPException(status_code=400, detail="سایت انتخابی نامعتبر است.")
+    raw_text = ""
+    if file is not None:
+        raw_bytes = await file.read()
+        if len(raw_bytes) > 5 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="حجم فایل کوکی خیلی زیاد است.")
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
+    elif cookie_text.strip():
+        raw_text = cookie_text.strip()
+    else:
+        raise HTTPException(status_code=400, detail="فایل یا متن کوکی ارسال نشده است.")
+
+    if "# Netscape HTTP Cookie File" not in raw_text and "\t" in raw_text:
+        raw_text = "# Netscape HTTP Cookie File\n" + raw_text
+
+    target = COOKIE_DIR / f"{s}.txt"
+    target.write_text(raw_text, encoding="utf-8")
+    entries = sum(1 for ln in raw_text.splitlines() if ln.strip() and not ln.startswith("#"))
+    return {"ok": True, "site": s, "entries": entries, "size_text": format_bytes(target.stat().st_size)}
+
+
+@app.delete("/api/cookies/{site}")
+def delete_cookie(site: str):
+    s = site.strip().lower()
+    if s not in ALLOWED_COOKIE_SITES:
+        raise HTTPException(status_code=400, detail="سایت نامعتبر است.")
+    p = COOKIE_DIR / f"{s}.txt"
+    if p.is_file():
+        p.unlink()
+    return {"ok": True, "site": s}
+
+
+# ====================== تحلیل لینک، پلی‌لیست و فایل مستقیم ======================
+def _probe_direct_url(url: str) -> Optional[dict[str, Any]]:
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=12, headers={"User-Agent": USER_AGENT})
+        if r.status_code >= 400:
+            r = requests.get(url, stream=True, allow_redirects=True, timeout=12, headers={"User-Agent": USER_AGENT})
+            r.close()
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if "text/html" in ctype:
+            return None
+        size = int(r.headers.get("Content-Length") or 0)
+        cd = r.headers.get("Content-Disposition") or ""
+        m = re.search(r"filename\*=UTF-8''([^;]+)|filename=\"?([^\";]+)\"?", cd, re.I)
+        fname = unquote(m.group(1) or m.group(2)) if m else Path(urlparse(r.url).path).name
+        fname = safe_filename(fname or "direct_file.bin")
+        return {
+            "is_direct": True,
+            "is_playlist": False,
+            "url": url,
+            "title": fname,
+            "filename": fname,
+            "content_type": ctype or "application/octet-stream",
+            "size_bytes": size,
+            "size_text": format_bytes(size) if size else "نامشخص",
+            "supports_range": "bytes" in (r.headers.get("Accept-Ranges") or "").lower(),
+        }
+    except Exception:
+        return None
+
+
+def _extract_info_sync(url: str) -> dict[str, Any]:
+    direct_exts = (".zip", ".rar", ".7z", ".apk", ".pdf", ".exe", ".iso", ".tar", ".gz", ".dmg", ".bin")
+    path_low = urlparse(url).path.lower()
+    if any(path_low.endswith(ext) for ext in direct_exts):
+        direct = _probe_direct_url(url)
+        if direct:
+            return direct
+
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": "in_playlist",
+        "skip_download": True,
+        "socket_timeout": 20,
+        "http_headers": {"User-Agent": USER_AGENT},
+    }
+    ck = get_cookie_file_for_url(url)
+    if ck:
+        opts["cookiefile"] = ck
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        direct = _probe_direct_url(url)
+        if direct:
+            return direct
+        raise RuntimeError(str(e))
+
+    if not info:
+        raise RuntimeError("اطلاعاتی از لینک استخراج نشد.")
+
+    # حالت پلی‌لیست یا پست چنداسلایدی
+    if info.get("_type") == "playlist" or (isinstance(info.get("entries"), list) and len(info.get("entries")) > 1):
+        entries_out = []
+        for idx, ent in enumerate(info.get("entries") or [], 1):
+            if not ent:
+                continue
+            ent_url = ent.get("webpage_url") or ent.get("url") or ""
+            if ent_url and not ent_url.startswith("http") and info.get("extractor_key") == "YoutubeTab":
+                ent_url = f"https://www.youtube.com/watch?v={ent.get('id', ent_url)}"
+            elif ent_url and not ent_url.startswith("http") and ent.get("id"):
+                ent_url = f"https://www.youtube.com/watch?v={ent['id']}"
+            thumb = ent.get("thumbnail")
+            if not thumb and ent.get("thumbnails"):
+                thumb = ent["thumbnails"][-1].get("url")
+            entries_out.append({
+                "index": idx,
+                "id": ent.get("id") or str(idx),
+                "title": ent.get("title") or f"آیتم {idx}",
+                "url": ent_url or url,
+                "duration": ent.get("duration"),
+                "duration_text": format_duration(ent.get("duration")),
+                "thumbnail": thumb,
+            })
+            if len(entries_out) >= 50:
+                break
+        return {
+            "is_direct": False,
+            "is_playlist": True,
+            "url": url,
+            "title": info.get("title") or "پلی‌لیست / مجموعه",
+            "uploader": info.get("uploader") or info.get("channel") or "",
+            "count": len(entries_out),
+            "entries": entries_out,
+        }
+
+    # حالت تک ویدیو / صدا
+    if isinstance(info.get("entries"), list) and len(info["entries"]) == 1:
+        info = info["entries"][0]
+
+    formats = info.get("formats") or []
+    best_audio_size = 0
+    for f in formats:
+        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none"):
+            sz = f.get("filesize") or f.get("filesize_approx") or 0
+            if sz > best_audio_size:
+                best_audio_size = sz
+
+    by_height: dict[int, dict[str, Any]] = {}
+    for f in formats:
+        vcodec = f.get("vcodec")
+        if vcodec in (None, "none"):
+            continue
+        height = f.get("height")
+        if not height or height < 144:
+            continue
+        has_audio = f.get("acodec") not in (None, "none")
+        raw_size = f.get("filesize") or f.get("filesize_approx") or 0
+        if not raw_size and f.get("tbr") and info.get("duration"):
+            raw_size = int((f["tbr"] * 1000 / 8) * info["duration"])
+        total_est = raw_size + (0 if has_audio else best_audio_size)
+        ext = f.get("ext") or "mp4"
+        fps = f.get("fps") or 30
+        score = (2 if ext == "mp4" else 1) * 100 + (50 if has_audio else 0) + (10 if "avc" in str(vcodec) else 0)
+        prev = by_height.get(height)
+        if not prev or score > prev["_score"]:
+            by_height[height] = {
+                "_score": score,
+                "format_id": f.get("format_id"),
+                "height": height,
+                "label": f"{height}p" + (" (60fps)" if fps and fps >= 50 else ""),
+                "ext": "mp4",
+                "has_audio": has_audio,
+                "size_bytes": total_est,
+                "size_text": format_bytes(total_est) if total_est else "تخمینی",
+                "quality": str(height),
+            }
+
+    video_qualities = sorted(by_height.values(), key=lambda x: x["height"], reverse=True)
+    for q in video_qualities:
+        q.pop("_score", None)
+
+    if not video_qualities:
+        video_qualities = [{
+            "format_id": "best",
+            "height": 720,
+            "label": "بهترین کیفیت موجود",
+            "ext": "mp4",
+            "has_audio": True,
+            "size_bytes": 0,
+            "size_text": "خودکار",
+            "quality": "best",
+        }]
+
+    subs_map = {}
+    for src_key, is_auto in (("subtitles", False), ("automatic_captions", True)):
+        for lang, items in (info.get(src_key) or {}).items():
+            if lang not in subs_map and items:
+                subs_map[lang] = {"lang": lang, "auto": is_auto}
+    priority_langs = ["fa", "en", "en-US", "ar", "tr", "fr", "de"]
+    subs_list = sorted(subs_map.values(), key=lambda x: (priority_langs.index(x["lang"]) if x["lang"] in priority_langs else 99, x["auto"], x["lang"]))[:25]
+
+    thumb = info.get("thumbnail")
+    if not thumb and info.get("thumbnails"):
+        thumb = info["thumbnails"][-1].get("url")
+
+    return {
+        "is_direct": False,
+        "is_playlist": False,
+        "url": info.get("webpage_url") or url,
+        "id": info.get("id"),
+        "title": info.get("title") or "ویدیو",
+        "uploader": info.get("uploader") or info.get("channel") or "",
+        "duration": info.get("duration") or 0,
+        "duration_text": format_duration(info.get("duration")),
+        "view_count": info.get("view_count"),
+        "thumbnail": thumb,
+        "extractor": info.get("extractor_key") or "",
+        "qualities": video_qualities,
+        "audio_size_text": format_bytes(best_audio_size) if best_audio_size else "تخمینی",
+        "subtitles": subs_list,
+    }
 
 
 @app.post("/api/info")
-def get_video_info(req: InfoRequest):
-    url = req.url.strip()
-    if not url:
-        raise HTTPException(status_code=400, detail="لینک ویدیو نمی‌تواند خالی باشد.")
-
-    tmp_dir = tempfile.mkdtemp(prefix="info_")
+async def inspect_url(req: InfoRequest):
+    u = validate_url(req.url)
     try:
-        explicit_playlist = is_explicit_playlist_url(url)
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": not explicit_playlist,
-            "skip_download": True,
-        }
-        if explicit_playlist:
-            ydl_opts["extract_flat"] = "in_playlist"
-            ydl_opts["playlistend"] = 40
-
-        cookie_file = prepare_cookie_file(tmp_dir)
-        if cookie_file:
-            ydl_opts["cookiefile"] = cookie_file
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                raise HTTPException(status_code=404, detail="اطلاعاتی برای این لینک پیدا نشد.")
-
-        # حالت پلی‌لیست کامل (مثل پلی‌لیست یوتیوب)
-        raw_entries = [e for e in (info.get("entries") or []) if e]
-        if explicit_playlist and raw_entries:
-            playlist_items = []
-            for idx, entry in enumerate(raw_entries[:40], start=1):
-                vid_id = entry.get("id") or ""
-                item_url = entry.get("webpage_url") or entry.get("url") or ""
-                if item_url and not item_url.startswith("http") and vid_id:
-                    item_url = f"https://www.youtube.com/watch?v={vid_id}"
-                thumb = entry.get("thumbnail") or ""
-                if not thumb and entry.get("thumbnails"):
-                    thumb = entry["thumbnails"][-1].get("url") or ""
-                elif not thumb and vid_id and "youtube" in url.lower():
-                    thumb = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
-                playlist_items.append({
-                    "index": idx,
-                    "title": entry.get("title") or f"ویدیو {idx}",
-                    "url": item_url or url,
-                    "thumbnail": thumb,
-                    "duration": int(entry.get("duration") or 0),
-                    "uploader": entry.get("uploader") or entry.get("channel") or "",
-                })
-
-            first_thumb = playlist_items[0]["thumbnail"] if playlist_items else ""
-            return {
-                "title": info.get("title") or "پلی‌لیست ویدیو",
-                "thumbnail": info.get("thumbnail") or first_thumb,
-                "duration": sum(i["duration"] for i in playlist_items),
-                "platform": detect_platform(url, info.get("extractor_key") or ""),
-                "uploader": info.get("uploader") or info.get("channel") or "",
-                "url": url,
-                "is_playlist": True,
-                "is_carousel": False,
-                "entries": playlist_items,
-                "qualities": ["best", "720", "audio"],
-                "sizes": {},
-                "description": (info.get("description") or "")[:2000],
-                "hashtags": extract_hashtags(info),
-                "subtitles": [],
-                "has_auto_subs": False,
-            }
-
-        # حالت پست چنداسلایدی (مثل اسلایدر اینستاگرام)
-        carousel_entries = []
-        if raw_entries:
-            if len(raw_entries) > 1:
-                for idx, entry in enumerate(raw_entries, start=1):
-                    carousel_entries.append({
-                        "index": idx,
-                        "title": entry.get("title") or f"اسلاید {idx}",
-                        "url": entry.get("webpage_url") or url,
-                        "thumbnail": entry.get("thumbnail") or "",
-                        "duration": int(entry.get("duration") or 0),
-                        "playlist_item": idx,
-                    })
-            info = raw_entries[0]
-
-        duration = float(info.get("duration") or 0)
-        formats = info.get("formats") or []
-
-        best_audio_size = None
-        audio_candidates = [
-            f for f in formats
-            if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
-        ]
-        if audio_candidates:
-            audio_sizes = [estimate_fmt_size(f, duration) for f in audio_candidates]
-            audio_sizes = [s for s in audio_sizes if s]
-            if audio_sizes:
-                best_audio_size = max(audio_sizes)
-        if not best_audio_size and duration > 0:
-            best_audio_size = 192 * 1000 / 8 * duration
-
-        standard_heights = [1080, 720, 480, 360]
-        height_sizes: dict[int, Optional[float]] = {}
-
-        for fmt in formats:
-            height = fmt.get("height")
-            vcodec = fmt.get("vcodec")
-            if not isinstance(height, int) or vcodec == "none":
-                continue
-            for target in standard_heights:
-                if abs(height - target) <= 20:
-                    sz = estimate_fmt_size(fmt, duration)
-                    if sz and fmt.get("acodec") in (None, "none") and best_audio_size:
-                        sz += best_audio_size
-                    prev = height_sizes.get(target)
-                    if target not in height_sizes or (sz and (not prev or sz > prev)):
-                        height_sizes[target] = sz
-
-        sorted_heights = sorted(height_sizes.keys(), reverse=True)
-        sorted_qualities = [str(h) for h in sorted_heights]
-        qualities = ["best"] + sorted_qualities + ["audio"]
-
-        best_size = height_sizes.get(sorted_heights[0]) if sorted_heights else None
-        if not best_size:
-            best_size = info.get("filesize") or info.get("filesize_approx")
-            if not best_size and formats:
-                all_sizes = [estimate_fmt_size(f, duration) for f in formats if f.get("vcodec") != "none"]
-                all_sizes = [s for s in all_sizes if s]
-                if all_sizes:
-                    best_size = max(all_sizes)
-
-        sizes: dict[str, Optional[str]] = {}
-        quality_details = []
-
-        best_text = format_size(best_size)
-        sizes["best"] = best_text
-        quality_details.append({
-            "id": "best",
-            "label": "بهترین کیفیت",
-            "size_bytes": int(best_size) if best_size else None,
-            "size_text": best_text,
-        })
-
-        for h in sorted_heights:
-            q_str = str(h)
-            s_val = height_sizes.get(h)
-            s_text = format_size(s_val)
-            sizes[q_str] = s_text
-            quality_details.append({
-                "id": q_str,
-                "label": f"{q_str}p",
-                "size_bytes": int(s_val) if s_val else None,
-                "size_text": s_text,
-            })
-
-        audio_text = format_size(best_audio_size)
-        sizes["audio"] = audio_text
-        quality_details.append({
-            "id": "audio",
-            "label": "فقط صوت",
-            "size_bytes": int(best_audio_size) if best_audio_size else None,
-            "size_text": audio_text,
-        })
-
-        manual_subs = list((info.get("subtitles") or {}).keys())
-        auto_subs = list((info.get("automatic_captions") or {}).keys())
-        preferred_langs = ["fa", "en", "ar", "de", "fr", "tr", "es"]
-        available_subs = [l for l in preferred_langs if l in manual_subs or l in auto_subs]
-        for l in manual_subs:
-            if l not in available_subs and len(available_subs) < 10:
-                available_subs.append(l)
-
-        return {
-            "title": info.get("title") or "ویدیو بدون عنوان",
-            "thumbnail": info.get("thumbnail") or "",
-            "duration": int(duration),
-            "platform": detect_platform(url, info.get("extractor_key") or ""),
-            "uploader": info.get("uploader") or info.get("channel") or "",
-            "url": url,
-            "is_playlist": False,
-            "is_carousel": len(carousel_entries) > 1,
-            "entries": carousel_entries,
-            "qualities": qualities,
-            "sizes": sizes,
-            "quality_details": quality_details,
-            "description": (info.get("description") or "")[:3000],
-            "hashtags": extract_hashtags(info),
-            "subtitles": available_subs,
-            "has_auto_subs": bool(auto_subs),
-        }
-    except HTTPException:
-        raise
+        return await asyncio.to_thread(_extract_info_sync, u)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"خطا در بررسی لینک: {str(e)}")
+        msg = str(e)
+        if "Sign in" in msg or "cookies" in msg.lower():
+            raise HTTPException(status_code=403, detail="این لینک نیاز به کوکی معتبر دارد؛ از بخش تنظیمات کوکی سایت را آپلود کنید.")
+        raise HTTPException(status_code=400, detail=f"خطا در بررسی لینک: {msg[:260]}")
+
+
+# ====================== جستجوی پیشرفته یوتیوب ======================
+def _search_youtube_sync(q: str, duration: str, limit: int) -> list[dict[str, Any]]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "socket_timeout": 15,
+    }
+    ck = COOKIE_DIR / "youtube.txt"
+    if ck.is_file() and ck.stat().st_size > 10:
+        opts["cookiefile"] = str(ck)
+
+    fetch_count = min(25, max(limit * 2, 15))
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        res = ydl.extract_info(f"ytsearch{fetch_count}:{q}", download=False)
+
+    items = []
+    for ent in (res or {}).get("entries") or []:
+        if not ent:
+            continue
+        dur = ent.get("duration") or 0
+        if duration == "short" and (dur <= 0 or dur > 240):
+            continue
+        if duration == "medium" and not (240 <= dur <= 1200):
+            continue
+        if duration == "long" and dur < 1200:
+            continue
+        vid = ent.get("id")
+        if not vid:
+            continue
+        thumbs = ent.get("thumbnails") or []
+        thumb = ent.get("thumbnail") or (thumbs[-1]["url"] if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+        items.append({
+            "id": vid,
+            "title": ent.get("title") or "بدون عنوان",
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "channel": ent.get("channel") or ent.get("uploader") or "",
+            "duration": dur,
+            "duration_text": format_duration(dur),
+            "view_count": ent.get("view_count"),
+            "thumbnail": thumb,
+        })
+        if len(items) >= limit:
+            break
+    return items
+
+
+@app.get("/api/search")
+async def search_videos(
+    q: str = Query(..., min_length=1),
+    duration: str = Query("any"),   # any | short | medium | long
+    limit: int = Query(12, ge=1, le=20),
+):
+    try:
+        items = await asyncio.to_thread(_search_youtube_sync, q.strip(), duration, limit)
+        return {"query": q.strip(), "results": items}
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"خطا در جستجو: {str(e)[:200]}")
+
+
+# ====================== موتور Job زنده (aria2c + yt-dlp + FFmpeg) ======================
+def _update_job(job_id: str, **fields) -> None:
+    job = JOBS.get(job_id)
+    if not job:
+        return
+    job.update(fields)
+    job["updated_at"] = time.time()
+
+
+async def _run_aria2_direct_job(job_id: str, req: JobStartRequest) -> None:
+    job_dir = ARIA2_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _update_job(job_id, status="starting", stage_text="در حال ارسال به موتور aria2c...")
+        options: dict[str, Any] = {"dir": str(job_dir)}
+        if req.custom_filename:
+            options["out"] = safe_filename(req.custom_filename)
+        gid = await aria2_rpc("aria2.addUri", [[req.url], options])
+        _update_job(job_id, gid=gid, status="downloading", stage_text="در حال دانلود چندکاناله با aria2c...")
+
+        while True:
+            job = JOBS.get(job_id)
+            if not job or job["status"] == "cancelled":
+                try:
+                    await aria2_rpc("aria2.forceRemove", [gid])
+                except Exception:
+                    pass
+                return
+
+            st = await aria2_rpc("aria2.tellStatus", [gid])
+            a_status = st.get("status")
+            total = int(st.get("totalLength") or 0)
+            done = int(st.get("completedLength") or 0)
+            speed = int(st.get("downloadSpeed") or 0)
+            pct = round((done / total * 100), 1) if total > 0 else 0.0
+            eta = int((total - done) / speed) if (speed > 0 and total > done) else None
+
+            files = st.get("files") or []
+            fpath = files[0].get("path") if files else ""
+            if fpath and (not job.get("title") or job["title"] == req.url):
+                job["title"] = Path(fpath).name
+
+            if a_status == "active":
+                _update_job(
+                    job_id,
+                    status="downloading",
+                    stage_text="در حال دانلود با aria2c (۸ کاناله)",
+                    downloaded_bytes=done,
+                    total_bytes=total,
+                    downloaded_text=format_bytes(done),
+                    total_text=format_bytes(total) if total else "نامشخص",
+                    speed_bytes=speed,
+                    speed_text=f"{format_bytes(speed)}/s",
+                    eta_seconds=eta,
+                    eta_text=format_eta(eta),
+                    percent=pct,
+                )
+            elif a_status == "paused":
+                _update_job(
+                    job_id,
+                    status="paused",
+                    stage_text="متوقف شده (آماده ادامه)",
+                    downloaded_bytes=done,
+                    total_bytes=total,
+                    downloaded_text=format_bytes(done),
+                    total_text=format_bytes(total) if total else "نامشخص",
+                    speed_bytes=0,
+                    speed_text="0 B/s",
+                    percent=pct,
+                )
+            elif a_status == "complete":
+                target = Path(fpath) if fpath and os.path.isfile(fpath) else None
+                if not target:
+                    candidates = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith(".aria2")]
+                    target = candidates[0] if candidates else None
+                if not target:
+                    raise RuntimeError("فایل دانلودشده پیدا نشد.")
+                res = register_temp_file(target, req.custom_filename or target.name, move=True)
+                _update_job(
+                    job_id,
+                    status="completed",
+                    stage_text="آماده ذخیره در گوشی",
+                    percent=100.0,
+                    downloaded_bytes=res["size_bytes"],
+                    total_bytes=res["size_bytes"],
+                    downloaded_text=res["size_text"],
+                    total_text=res["size_text"],
+                    speed_text="0 B/s",
+                    eta_text="00:00",
+                    result=res,
+                )
+                return
+            elif a_status in ("error", "removed"):
+                err_msg = st.get("errorMessage") or "دانلود متوقف یا با خطا مواجه شد."
+                if job["status"] != "cancelled":
+                    _update_job(job_id, status="error", stage_text="خطا در دانلود", error=err_msg)
+                return
+
+            await asyncio.sleep(0.8)
+    except Exception as e:
+        if JOBS.get(job_id, {}).get("status") != "cancelled":
+            _update_job(job_id, status="error", stage_text="خطا در دانلود", error=str(e)[:260])
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
-@app.get("/api/thumbnail")
-def download_thumbnail(
-    url: str = Query(..., description="آدرس تصویر کاور"),
-    title: str = Query("cover", description="نام فایل"),
-):
-    clean_url = url.strip()
-    if not clean_url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="آدرس کاور معتبر نیست.")
+ARIA2_LINE_RE = re.compile(
+    r"\[#[0-9a-f]+\s+([\d.]+[KMGTP]?i?B)/([\d.]+[KMGTP]?i?B)\((\d+)%\).*?DL:([\d.]+[KMGTP]?i?B)(?:/s)?(?:\s+ETA:([0-9dhms]+))?",
+    re.I,
+)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
-    try:
-        req = urllib.request.Request(
-            clean_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+
+async def _run_ffmpeg_postprocess(job_id: str, src: Path, job_dir: Path, req: JobStartRequest) -> Path:
+    if req.mode == "gif":
+        _update_job(job_id, status="processing", stage_text="در حال ساخت فایل GIF با کیفیت...")
+        out_gif = job_dir / f"{src.stem}.gif"
+        palette = job_dir / "palette.png"
+        vf_base = "fps=12,scale=480:-1:flags=lanczos"
+        dur_args = ["-t", "20"] if not (req.clip_start or req.clip_end) else []
+        p1 = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", str(src), *dur_args,
+            "-vf", f"{vf_base},palettegen", str(palette),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = resp.read()
-            content_type = resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+        await p1.wait()
+        p2 = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", str(src), "-i", str(palette), *dur_args,
+            "-lavfi", f"{vf_base} [x]; [x][1:v] paletteuse", str(out_gif),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        rc = await p2.wait()
+        if rc == 0 and out_gif.is_file():
+            return out_gif
+        raise RuntimeError("تبدیل به GIF با خطا مواجه شد.")
 
-        ext = ".jpg"
-        if "png" in content_type:
-            ext = ".png"
-        elif "webp" in content_type:
-            ext = ".webp"
+    needs_edit = (
+        req.mode == "video"
+        and (req.compress_crf is not None or req.mute_audio or abs((req.speed or 1.0) - 1.0) > 0.02)
+    )
+    if not needs_edit:
+        return src
 
-        return Response(
-            content=data,
-            media_type=content_type,
-            headers=build_attachment_headers(title, ext, "cover"),
+    _update_job(job_id, status="processing", stage_text="در حال پردازش ویدیو با FFmpeg...")
+    out_mp4 = job_dir / f"{src.stem}_edited.mp4"
+    cmd = ["ffmpeg", "-y", "-i", str(src)]
+
+    speed = max(0.5, min(2.0, float(req.speed or 1.0)))
+    vfilters = []
+    if abs(speed - 1.0) > 0.02:
+        vfilters.append(f"setpts={1.0 / speed:.4f}*PTS")
+    if vfilters:
+        cmd += ["-vf", ",".join(vfilters)]
+
+    crf = req.compress_crf if req.compress_crf in (24, 28, 32) else 23
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf)]
+
+    if req.mute_audio:
+        cmd += ["-an"]
+    else:
+        if abs(speed - 1.0) > 0.02:
+            cmd += ["-af", f"atempo={speed:.3f}"]
+        cmd += ["-c:a", "aac", "-b:a", "128k"]
+
+    cmd += ["-movflags", "+faststart", str(out_mp4)]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
+    )
+    JOB_PROCS[job_id] = proc
+    _, err_bytes = await proc.communicate()
+    JOB_PROCS.pop(job_id, None)
+    if proc.returncode != 0 or not out_mp4.is_file():
+        raise RuntimeError("پردازش FFmpeg ناموفق بود: " + err_bytes.decode("utf-8", "ignore")[-160:])
+    return out_mp4
+
+
+async def _run_ytdlp_job(job_id: str, req: JobStartRequest) -> None:
+    job_dir = WORK_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        has_clip = bool((req.clip_start or "").strip() or (req.clip_end or "").strip())
+        use_aria2 = bool(req.use_aria2) and not has_clip and req.mode != "gif"
+
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--newline",
+            "--progress",
+            "--no-colors",
+            "--retries", "5",
+            "--fragment-retries", "5",
+            "--user-agent", USER_AGENT,
+            "--progress-template",
+            "download:YTDLP|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s",
+            "-o", str(job_dir / "%(title).90s.%(ext)s"),
+        ]
+
+        ck = get_cookie_file_for_url(req.url)
+        if ck:
+            cmd += ["--cookies", ck]
+
+        if req.mode == "audio":
+            afmt = req.audio_format if req.audio_format in ("mp3", "m4a", "opus") else "mp3"
+            abr = req.audio_bitrate if req.audio_bitrate in ("128", "192", "320") else "192"
+            cmd += [
+                "-f", "bestaudio/best",
+                "-x", "--audio-format", afmt,
+                "--audio-quality", f"{abr}K",
+                "--add-metadata",
+            ]
+            if afmt in ("mp3", "m4a"):
+                cmd += ["--embed-thumbnail"]
+        elif req.mode == "gif":
+            cmd += ["-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best", "--merge-output-format", "mp4"]
+        else:
+            if req.format_id and req.format_id != "best":
+                cmd += ["-f", f"{req.format_id}+bestaudio[ext=m4a]/{req.format_id}+bestaudio/{req.format_id}/best"]
+            elif req.quality and req.quality.isdigit():
+                h = int(req.quality)
+                cmd += ["-f", f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"]
+            else:
+                cmd += ["-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"]
+            cmd += ["--merge-output-format", "mp4"]
+
+        if has_clip:
+            s_sec = parse_time_to_seconds(req.clip_start) if req.clip_start else 0
+            e_sec = parse_time_to_seconds(req.clip_end) if req.clip_end else None
+            section = f"*{s_sec or 0}-{e_sec if e_sec is not None else 'inf'}"
+            cmd += ["--download-sections", section, "--force-keyframes-at-cuts"]
+
+        if req.sponsorblock:
+            cmd += ["--sponsorblock-remove", "sponsor,selfpromo,intro,outro"]
+
+        if use_aria2:
+            cmd += [
+                "--external-downloader", "aria2c",
+                "--external-downloader-args",
+                "aria2c:-x 8 -s 8 -k 1M --summary-interval=1 --console-log-level=notice --file-allocation=none",
+            ]
+
+        cmd.append(req.url)
+
+        _update_job(
+            job_id,
+            status="downloading",
+            engine="yt-dlp+aria2c" if use_aria2 else "yt-dlp",
+            stage_text="در حال اتصال و شروع دانلود با aria2c..." if use_aria2 else "در حال اتصال به سرور منبع...",
+        )
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        JOB_PROCS[job_id] = proc
+
+        buf = ""
+        last_error_line = ""
+        while True:
+            chunk = await proc.stdout.read(256)
+            if not chunk:
+                break
+            text = ANSI_RE.sub("", chunk.decode("utf-8", errors="ignore"))
+            buf += text
+            lines = re.split(r"[\r\n]+", buf)
+            buf = lines.pop()
+
+            for raw_ln in lines:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if "ERROR:" in ln:
+                    last_error_line = ln.split("ERROR:", 1)[-1].strip()
+                if ln.startswith("YTDLP|"):
+                    parts = ln.split("|")
+                    if len(parts) >= 7:
+                        try:
+                            dl = float(parts[1]) if parts[1] not in ("NA", "None", "") else 0.0
+                            tot = float(parts[2]) if parts[2] not in ("NA", "None", "") else 0.0
+                            if not tot:
+                                tot = float(parts[3]) if parts[3] not in ("NA", "None", "") else 0.0
+                            spd = float(parts[4]) if parts[4] not in ("NA", "None", "") else 0.0
+                            eta = float(parts[5]) if parts[5] not in ("NA", "None", "") else None
+                            pct_m = re.search(r"([\d.]+)", parts[6])
+                            pct = float(pct_m.group(1)) if pct_m else (round(dl / tot * 100, 1) if tot else 0.0)
+                            if JOBS.get(job_id, {}).get("status") != "paused":
+                                _update_job(
+                                    job_id,
+                                    status="downloading",
+                                    stage_text="در حال دانلود برش ویدیو..." if has_clip else "در حال دانلود از منبع...",
+                                    downloaded_bytes=int(dl),
+                                    total_bytes=int(tot),
+                                    downloaded_text=format_bytes(dl),
+                                    total_text=format_bytes(tot) if tot else "تخمینی",
+                                    speed_bytes=int(spd),
+                                    speed_text=f"{format_bytes(spd)}/s" if spd else "--",
+                                    eta_seconds=int(eta) if eta is not None else None,
+                                    eta_text=format_eta(eta),
+                                    percent=min(99.5, round(pct, 1)),
+                                )
+                        except ValueError:
+                            pass
+                else:
+                    am = ARIA2_LINE_RE.search(ln)
+                    if am and JOBS.get(job_id, {}).get("status") != "paused":
+                        dl = parse_human_size(am.group(1))
+                        tot = parse_human_size(am.group(2))
+                        pct = float(am.group(3))
+                        spd = parse_human_size(am.group(4))
+                        eta = parse_eta_str(am.group(5) or "")
+                        _update_job(
+                            job_id,
+                            status="downloading",
+                            stage_text="در حال دانلود چندکاناله با aria2c...",
+                            downloaded_bytes=int(dl),
+                            total_bytes=int(tot),
+                            downloaded_text=format_bytes(dl),
+                            total_text=format_bytes(tot),
+                            speed_bytes=int(spd),
+                            speed_text=f"{format_bytes(spd)}/s",
+                            eta_seconds=eta,
+                            eta_text=format_eta(eta),
+                            percent=min(99.5, pct),
+                        )
+                    elif "[Merger]" in ln or "[ExtractAudio]" in ln or "[SponsorBlock]" in ln or "Fixup" in ln:
+                        _update_job(job_id, status="processing", stage_text="در حال ادغام و نهایی‌سازی (FFmpeg)...", speed_text="--")
+
+        rc = await proc.wait()
+        JOB_PROCS.pop(job_id, None)
+
+        if JOBS.get(job_id, {}).get("status") == "cancelled":
+            return
+
+        if rc != 0:
+            raise RuntimeError(last_error_line or f"فرآیند دانلود با کد خطای {rc} متوقف شد.")
+
+        candidates = [
+            p for p in job_dir.iterdir()
+            if p.is_file() and not p.name.endswith((".part", ".ytdl", ".aria2", ".webp", ".jpg", ".png"))
+        ]
+        if not candidates:
+            candidates = [p for p in job_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl", ".aria2"))]
+        if not candidates:
+            raise RuntimeError("فایل خروجی پس از دانلود پیدا نشد.")
+
+        media_file = max(candidates, key=lambda p: p.stat().st_size)
+        media_file = await _run_ffmpeg_postprocess(job_id, media_file, job_dir, req)
+
+        final_name = req.custom_filename or media_file.name
+        res = register_temp_file(media_file, final_name, move=True)
+        _update_job(
+            job_id,
+            status="completed",
+            stage_text="آماده ذخیره در گوشی",
+            percent=100.0,
+            downloaded_bytes=res["size_bytes"],
+            total_bytes=res["size_bytes"],
+            downloaded_text=res["size_text"],
+            total_text=res["size_text"],
+            speed_text="0 B/s",
+            eta_text="00:00",
+            result=res,
         )
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"خطا در دانلود کاور: {str(e)}")
+        if JOBS.get(job_id, {}).get("status") != "cancelled":
+            _update_job(job_id, status="error", stage_text="خطا در دانلود", error=str(e)[:280])
+    finally:
+        JOB_PROCS.pop(job_id, None)
+        JOB_TASKS.pop(job_id, None)
+        shutil.rmtree(job_dir, ignore_errors=True)
 
 
-@app.get("/api/subtitles")
-def download_subtitles(
-    url: str = Query(..., description="لینک ویدیو"),
-    lang: str = Query("fa", description="کد زبان زیرنویس مثل fa یا en"),
-):
-    tmp_dir = tempfile.mkdtemp(prefix="srt_")
+def _prune_old_jobs() -> None:
+    if len(JOBS) <= 30:
+        return
+    done_jobs = sorted(
+        [(jid, j) for jid, j in JOBS.items() if j["status"] in ("completed", "error", "cancelled")],
+        key=lambda x: x[1]["created_at"],
+    )
+    for jid, _ in done_jobs[: len(JOBS) - 25]:
+        JOBS.pop(jid, None)
+
+
+@app.post("/api/jobs/start")
+async def start_job(req: JobStartRequest):
+    u = validate_url(req.url)
+    req.url = u
+    _prune_old_jobs()
+
+    active = sum(1 for j in JOBS.values() if j["status"] in ("queued", "starting", "downloading", "processing", "paused"))
+    if active >= MAX_ACTIVE_JOBS:
+        raise HTTPException(status_code=429, detail=f"حداکثر {MAX_ACTIVE_JOBS} دانلود هم‌زمان مجاز است؛ منتظر اتمام یا لغو یکی بمانید.")
+
+    job_id = uuid.uuid4().hex[:12]
+    JOBS[job_id] = {
+        "job_id": job_id,
+        "url": u,
+        "title": req.title or req.custom_filename or Path(urlparse(u).path).name or u[:60],
+        "mode": req.mode,
+        "engine": "aria2c" if req.mode == "direct" else ("yt-dlp+aria2c" if req.use_aria2 else "yt-dlp"),
+        "status": "queued",
+        "stage_text": "در صف شروع...",
+        "percent": 0.0,
+        "downloaded_bytes": 0,
+        "total_bytes": 0,
+        "downloaded_text": "0 B",
+        "total_text": "در حال بررسی...",
+        "speed_bytes": 0,
+        "speed_text": "--",
+        "eta_seconds": None,
+        "eta_text": "--",
+        "gid": None,
+        "error": None,
+        "result": None,
+        "created_at": time.time(),
+        "updated_at": time.time(),
+    }
+
+    if req.mode == "direct":
+        task = asyncio.create_task(_run_aria2_direct_job(job_id, req))
+    else:
+        task = asyncio.create_task(_run_ytdlp_job(job_id, req))
+    JOB_TASKS[job_id] = task
+    return JOBS[job_id]
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    ordered = sorted(JOBS.values(), key=lambda j: j["created_at"], reverse=True)
+    return {"jobs": ordered[:25]}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="این دانلود پیدا نشد.")
+    return job
+
+
+@app.post("/api/jobs/{job_id}/pause")
+async def pause_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="دانلود پیدا نشد.")
+    if job["status"] not in ("downloading", "processing"):
+        return job
+    if job.get("gid"):
+        await aria2_rpc("aria2.pause", [job["gid"]])
+    elif job_id in JOB_PROCS:
+        try:
+            os.killpg(JOB_PROCS[job_id].pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            pass
+    _update_job(job_id, status="paused", stage_text="متوقف شده (آماده ادامه)", speed_text="0 B/s")
+    return JOBS[job_id]
+
+
+@app.post("/api/jobs/{job_id}/resume")
+async def resume_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="دانلود پیدا نشد.")
+    if job["status"] != "paused":
+        return job
+    if job.get("gid"):
+        await aria2_rpc("aria2.unpause", [job["gid"]])
+    elif job_id in JOB_PROCS:
+        try:
+            os.killpg(JOB_PROCS[job_id].pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+    _update_job(job_id, status="downloading", stage_text="در حال ادامه دانلود...")
+    return JOBS[job_id]
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="دانلود پیدا نشد.")
+    _update_job(job_id, status="cancelled", stage_text="لغو شد", speed_text="0 B/s")
+    if job.get("gid"):
+        try:
+            await aria2_rpc("aria2.forceRemove", [job["gid"]])
+        except Exception:
+            pass
+    proc = JOB_PROCS.pop(job_id, None)
+    if proc:
+        try:
+            os.killpg(proc.pid, signal.SIGCONT)
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    return JOBS[job_id]
+
+
+@app.delete("/api/jobs/{job_id}")
+async def delete_job(job_id: str):
+    if job_id in JOBS and JOBS[job_id]["status"] in ("downloading", "paused", "processing", "starting"):
+        await cancel_job(job_id)
+    JOBS.pop(job_id, None)
+    return {"ok": True}
+
+
+# ====================== آزمایشگاه زیرنویس و هوش مصنوعی Gemini ======================
+def _gemini_generate_sync(api_key: str, prompt: str, system: str) -> str:
+    if not api_key or not api_key.strip():
+        raise HTTPException(status_code=400, detail="کلید Gemini API در تنظیمات وارد نشده است.")
+    key = api_key.strip()
+    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    last_err = ""
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        r = requests.post(
+            url,
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={
+                "systemInstruction": {"parts": [{"text": system}]},
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            },
+            timeout=65,
+        )
+        if r.status_code == 200:
+            data = r.json()
+            cands = data.get("candidates") or []
+            if cands:
+                parts = (cands[0].get("content") or {}).get("parts") or []
+                out = "".join(p.get("text", "") for p in parts).strip()
+                if out:
+                    return out
+        last_err = f"HTTP {r.status_code}: {r.text[:180]}"
+        if r.status_code in (400, 401, 403):
+            break
+    raise RuntimeError(f"خطای سرویس Gemini: {last_err}")
+
+
+def _fetch_srt_sync(url: str, lang: str = "en") -> tuple[str, str]:
+    sub_dir = WORK_DIR / f"sub_{uuid.uuid4().hex[:8]}"
+    sub_dir.mkdir(parents=True, exist_ok=True)
     try:
-        cookie_file = prepare_cookie_file(tmp_dir)
-        out_tmpl = os.path.join(tmp_dir, "subtitle.%(ext)s")
-        opts = {
+        opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
-            "noplaylist": True,
             "skip_download": True,
             "writesubtitles": True,
             "writeautomaticsub": True,
-            "subtitleslangs": [lang.strip().lower()],
+            "subtitleslangs": [lang, f"{lang}-orig", "fa", "en"] if lang else ["fa", "en"],
             "subtitlesformat": "srt/vtt/best",
+            "outtmpl": str(sub_dir / "sub.%(ext)s"),
             "postprocessors": [{"key": "FFmpegSubtitlesConvertor", "format": "srt"}],
-            "outtmpl": out_tmpl,
         }
-        if cookie_file:
-            opts["cookiefile"] = cookie_file
-
+        ck = get_cookie_file_for_url(url)
+        if ck:
+            opts["cookiefile"] = ck
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url.strip(), download=True)
-            if info and "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            title = (info or {}).get("title") or "subtitle"
-
-        srt_files = [
-            os.path.join(tmp_dir, f)
-            for f in os.listdir(tmp_dir)
-            if f.endswith(".srt") or f.endswith(".vtt")
-        ]
-        if not srt_files:
-            raise HTTPException(
-                status_code=404,
-                detail=f"زیرنویس با زبان ({lang}) برای این ویدیو موجود نیست.",
-            )
-
-        sub_path = sorted(srt_files, key=lambda p: 0 if p.endswith(".srt") else 1)[0]
-        ext = os.path.splitext(sub_path)[1] or ".srt"
-
-        return FileResponse(
-            path=sub_path,
-            media_type="text/plain; charset=utf-8",
-            headers=build_attachment_headers(f"{title}_{lang}", ext, "subtitle"),
-            background=BackgroundTask(shutil.rmtree, tmp_dir, True),
-        )
-    except HTTPException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=f"خطا در دانلود زیرنویس: {str(e)}")
+            info = ydl.extract_info(url, download=True)
+        title = (info or {}).get("title") or "subtitle"
+        srts = sorted(sub_dir.glob("*.srt"), key=lambda p: (0 if f".{lang}." in p.name else 1, p.name))
+        if not srts:
+            vtts = list(sub_dir.glob("*.vtt"))
+            if vtts:
+                return vtts[0].read_text(encoding="utf-8", errors="ignore"), title
+            raise RuntimeError("زیرنویسی برای این ویدیو و زبان انتخابی پیدا نشد.")
+        return srts[0].read_text(encoding="utf-8", errors="ignore"), title
+    finally:
+        shutil.rmtree(sub_dir, ignore_errors=True)
 
 
-@app.post("/api/transcript")
-def get_transcript(req: TranscriptRequest):
-    if not req.url.strip():
-        raise HTTPException(status_code=400, detail="لینک ویدیو خالی است.")
-    return fetch_transcript_internal(req.url.strip(), req.lang)
+def _srt_to_plain_text(srt: str) -> str:
+    lines = []
+    seen = set()
+    for ln in srt.splitlines():
+        s = ln.strip()
+        if not s or s.isdigit() or "-->" in s or s.startswith("WEBVTT"):
+            continue
+        s = re.sub(r"<[^>]+>", "", s).strip()
+        if s and s not in seen:
+            lines.append(s)
+            seen.add(s)
+    return "\n".join(lines)
 
 
-@app.post("/api/summarize")
-def summarize_video(req: SummarizeRequest):
-    api_key = (req.api_key or "").strip()
-    if not api_key:
-        raise HTTPException(status_code=400, detail="لطفاً ابتدا کلید رایگان Gemini API را در تنظیمات وارد کنید.")
+def _translate_srt_sync(srt_text: str, api_key: str) -> str:
+    blocks = re.split(r"\r?\n\r?\n+", srt_text.strip())
+    parsed = []
+    for b in blocks:
+        lines = [l for l in b.splitlines() if l.strip()]
+        if len(lines) >= 3 and "-->" in lines[1]:
+            parsed.append((lines[0], lines[1], "\n".join(lines[2:])))
+    if not parsed:
+        raise RuntimeError("ساختار فایل SRT معتبر نیست.")
 
-    text = (req.text or "").strip()
-    title = ""
-    if not text:
-        if not req.url or not req.url.strip():
-            raise HTTPException(status_code=400, detail="لینک یا متن ویدیو برای خلاصه‌سازی ارسال نشده است.")
-        tr = fetch_transcript_internal(req.url.strip(), req.lang)
-        text = tr["full_text"]
-        title = tr["title"]
-
-    excerpt = text[:18000]
-    prompt = (
-        "متن زیر زیرنویس یک ویدیو است. آن را به فارسی روان، شفاف و ساختاریافته خلاصه کن:\n"
-        "۱. یک پاراگراف کوتاه درباره موضوع اصلی ویدیو.\n"
-        "۲. لیست نکات کلیدی و مهم ویدیو به صورت بولت‌پوینت.\n"
-        "۳. نتیجه‌گیری نهایی در ۲ جمله.\n\n"
-        f"عنوان ویدیو: {title}\n\n"
-        f"متن:\n{excerpt}"
+    translated_blocks = []
+    batch_size = 35
+    system = (
+        "تو مترجم حرفه‌ای زیرنویس فیلم و ویدیو به فارسی روان و طبیعی هستی. "
+        "هر ورودی به شکل JSON با آرایه‌ای از جملات ارسال می‌شود. دقیقاً یک آرایه JSON هم‌تعداد از ترجمه فارسی برگردان و هیچ توضیح اضافه‌ای ننویس."
     )
-
-    model_name = re.sub(r"[^a-zA-Z0-9._-]", "", req.model or "gemini-2.5-flash")
-    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={quote(api_key)}"
-    payload = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.4},
-    }).encode("utf-8")
-
-    http_req = urllib.request.Request(
-        endpoint,
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(http_req, timeout=35) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        candidates = body.get("candidates") or []
-        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-        summary = "".join(p.get("text", "") for p in parts).strip()
-        if not summary:
-            raise HTTPException(status_code=500, detail="پاسخی از هوش مصنوعی دریافت نشد.")
-        return {"title": title, "summary": summary}
-    except urllib.error.HTTPError as he:
-        err_body = he.read().decode("utf-8", errors="ignore")
-        raise HTTPException(
-            status_code=400,
-            detail=f"خطای سرویس Gemini API (کد {he.code}). کلید API را بررسی کنید. {err_body[:180]}",
-        )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"خطا در خلاصه‌سازی: {str(e)}")
-
-
-@app.get("/api/download")
-def download_video(
-    url: str = Query(..., description="لینک ویدیو"),
-    quality: str = Query("best", description="کیفیت: best، 1080، 720، 480، 360، audio یا gif"),
-    start: Optional[str] = Query(None, description="زمان شروع مثل 00:20"),
-    end: Optional[str] = Query(None, description="زمان پایان مثل 01:10"),
-    audio_format: str = Query("mp3", description="فرمت صدا: mp3 یا m4a"),
-    audio_bitrate: str = Query("192", description="کیفیت صدا: 128، 192 یا 320"),
-    sponsorblock: bool = Query(False, description="حذف خودکار تبلیغات و اسپانسر یوتیوب"),
-    playlist_item: Optional[int] = Query(None, ge=1, description="شماره اسلاید در پست چندتایی"),
-):
-    url = url.strip()
-    if not url:
-        raise HTTPException(status_code=400, detail="لینک ویدیو ارسال نشده است.")
-
-    try:
-        start_sec = parse_time_to_seconds(start)
-        end_sec = parse_time_to_seconds(end)
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-
-    if start_sec is not None and start_sec < 0:
-        raise HTTPException(status_code=400, detail="زمان شروع نمی‌تواند منفی باشد.")
-    if start_sec is not None and end_sec is not None and end_sec <= start_sec:
-        raise HTTPException(status_code=400, detail="زمان پایان باید بزرگ‌تر از زمان شروع باشد.")
-
-    is_gif = quality.lower() == "gif"
-    if is_gif:
-        if start_sec is None:
-            start_sec = 0.0
-        if end_sec is None or (end_sec - start_sec) > 15:
-            end_sec = start_sec + 10.0
-
-    should_trim = start_sec is not None or end_sec is not None
-    clean_audio_fmt = "m4a" if audio_format.lower() == "m4a" else "mp3"
-    clean_bitrate = audio_bitrate if audio_bitrate in ("128", "192", "320") else "192"
-
-    tmp_dir = tempfile.mkdtemp(prefix="dl_")
-    output_template = os.path.join(tmp_dir, "media.%(ext)s")
-
-    def build_ydl_opts(use_ranges: bool) -> dict:
-        opts = {
-            "outtmpl": output_template,
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": playlist_item is None,
-        }
-        if playlist_item is not None:
-            opts["playlist_items"] = str(playlist_item)
-
-        cookie_file = prepare_cookie_file(tmp_dir)
-        if cookie_file:
-            opts["cookiefile"] = cookie_file
-
-        postprocessors = []
-
-        if quality == "audio":
-            opts["format"] = "bestaudio/best"
-            postprocessors.append({
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": clean_audio_fmt,
-                "preferredquality": clean_bitrate,
-            })
-        elif is_gif:
-            opts["format"] = "bestvideo[height<=480][ext=mp4]/best[height<=480]/best"
-            opts["merge_output_format"] = "mp4"
-        elif quality.isdigit():
-            h = int(quality)
-            opts["format"] = (
-                f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
-                f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
-            )
-            opts["merge_output_format"] = "mp4"
-        else:
-            opts["format"] = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-            opts["merge_output_format"] = "mp4"
-
-        if sponsorblock and not should_trim and ("youtube" in url.lower() or "youtu.be" in url.lower()):
-            sb_cats = ["sponsor", "selfpromo", "interaction", "intro", "outro"]
-            postprocessors.append({"key": "SponsorBlock", "categories": sb_cats})
-            postprocessors.append({"key": "ModifyChapters", "remove_sponsor_segments": sb_cats})
-
-        if postprocessors:
-            opts["postprocessors"] = postprocessors
-
-        if use_ranges and should_trim:
-            s = start_sec if start_sec is not None else 0.0
-            e = end_sec if end_sec is not None else float("inf")
-            opts["download_ranges"] = download_range_func(None, [(s, e)])
-            opts["force_keyframes_at_cuts"] = True
-
-        return opts
-
-    try:
-        trimmed_by_ytdlp = False
+    for i in range(0, len(parsed), batch_size):
+        chunk = parsed[i : i + batch_size]
+        texts = [c[2] for c in chunk]
+        prompt = json.dumps(texts, ensure_ascii=False)
+        raw = _gemini_generate_sync(api_key, prompt, system)
+        m = re.search(r"\[.*\]", raw, re.S)
         try:
-            with yt_dlp.YoutubeDL(build_ydl_opts(use_ranges=should_trim)) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if "entries" in info and info["entries"]:
-                    entries = [e for e in info["entries"] if e]
-                    info = entries[0] if entries else info
-                title = info.get("title") or "video"
-                trimmed_by_ytdlp = should_trim
+            tr_list = json.loads(m.group(0) if m else raw)
+            if not isinstance(tr_list, list) or len(tr_list) != len(chunk):
+                raise ValueError
         except Exception:
-            if not should_trim:
-                raise
-            for fname in os.listdir(tmp_dir):
-                if fname != "cookies.txt":
-                    try:
-                        os.remove(os.path.join(tmp_dir, fname))
-                    except OSError:
-                        pass
-            with yt_dlp.YoutubeDL(build_ydl_opts(use_ranges=False)) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if "entries" in info and info["entries"]:
-                    entries = [e for e in info["entries"] if e]
-                    info = entries[0] if entries else info
-                title = info.get("title") or "video"
+            tr_list = texts
+        for (idx, ts, _), fa_txt in zip(chunk, tr_list):
+            translated_blocks.append(f"{idx}\n{ts}\n{str(fa_txt).strip()}")
+    return "\n\n".join(translated_blocks) + "\n"
 
-        files = [
-            os.path.join(tmp_dir, f)
-            for f in os.listdir(tmp_dir)
-            if os.path.isfile(os.path.join(tmp_dir, f))
-            and not f.endswith(".part")
-            and f != "cookies.txt"
-        ]
-        if not files:
-            raise HTTPException(status_code=500, detail="فایل دانلودشده پیدا نشد.")
 
-        file_path = max(files, key=os.path.getsize)
-        ext = os.path.splitext(file_path)[1] or (f".{clean_audio_fmt}" if quality == "audio" else ".mp4")
+@app.post("/api/subtitles/fetch")
+async def fetch_or_translate_subtitle(req: SubtitleRequest):
+    try:
+        if req.raw_srt and req.raw_srt.strip():
+            srt_text, title = req.raw_srt.strip(), "translated_sub"
+        else:
+            u = validate_url(req.url)
+            srt_text, title = await asyncio.to_thread(_fetch_srt_sync, u, req.lang)
 
-        if is_gif:
-            gif_path = os.path.join(tmp_dir, "output.gif")
-            cmd = ["ffmpeg", "-y", "-threads", "1"]
-            if not trimmed_by_ytdlp and start_sec is not None:
-                cmd += ["-ss", str(start_sec)]
-            cmd += ["-i", file_path]
-            if not trimmed_by_ytdlp and end_sec is not None:
-                dur = min(15.0, max(1.0, end_sec - (start_sec or 0.0)))
-                cmd += ["-t", str(dur)]
-            else:
-                cmd += ["-t", "15"]
-            cmd += [
-                "-vf", "fps=10,scale=420:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-                gif_path,
-            ]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            file_path = gif_path
-            ext = ".gif"
-        elif should_trim and not trimmed_by_ytdlp:
-            trimmed_path = os.path.join(tmp_dir, f"trimmed{ext}")
-            cmd = ["ffmpeg", "-y", "-threads", "1"]
-            if start_sec is not None:
-                cmd += ["-ss", str(start_sec)]
-            cmd += ["-i", file_path]
-            if end_sec is not None:
-                dur = end_sec - (start_sec or 0.0)
-                cmd += ["-t", str(dur)]
-            if ext.lower() == ".mp3":
-                cmd += ["-c:a", "libmp3lame", "-b:a", f"{clean_bitrate}k", trimmed_path]
-            elif ext.lower() == ".m4a":
-                cmd += ["-c:a", "aac", "-b:a", f"{clean_bitrate}k", trimmed_path]
-            else:
-                cmd += ["-c", "copy", trimmed_path]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            file_path = trimmed_path
+        if req.translate_to_fa:
+            if not req.api_key:
+                raise HTTPException(status_code=400, detail="برای ترجمه زیرنویس، کلید Gemini API را در تنظیمات وارد کنید.")
+            srt_text = await asyncio.to_thread(_translate_srt_sync, srt_text, req.api_key)
+            fname = safe_filename(f"{title}_fa.srt", "subtitle_fa.srt")
+        else:
+            fname = safe_filename(f"{title}_{req.lang}.srt", "subtitle.srt")
 
-        suffix = "_gif" if is_gif else ("_clip" if should_trim else "")
-        media_map = {
-            ".mp3": "audio/mpeg",
-            ".m4a": "audio/mp4",
-            ".gif": "image/gif",
-            ".mp4": "video/mp4",
+        file_meta = register_temp_bytes(srt_text.encode("utf-8-sig"), fname, "application/x-subrip")
+        return {
+            "ok": True,
+            "title": title,
+            "preview": srt_text[:4500],
+            "file": file_meta,
         }
-        media_type = media_map.get(ext.lower(), "application/octet-stream")
-
-        return FileResponse(
-            path=file_path,
-            media_type=media_type,
-            headers=build_attachment_headers(f"{title}{suffix}", ext, "download"),
-            background=BackgroundTask(shutil.rmtree, tmp_dir, True),
-        )
     except HTTPException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
         raise
     except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=f"خطا در دانلود فایل: {str(e)}")
+        raise HTTPException(status_code=400, detail=str(e)[:260])
 
 
-# ==================== جعبه ابزار رسانه (فایل‌های داخل گوشی) ====================
+@app.post("/api/ai/analyze")
+async def ai_analyze_video(req: AIAnalyzeRequest):
+    u = validate_url(req.url)
+    if not req.api_key.strip():
+        raise HTTPException(status_code=400, detail="لطفاً کلید رایگان Gemini API را در تب تنظیمات وارد کنید.")
 
-@app.post("/api/tools/video-to-audio")
-def tool_video_to_audio(
-    file: UploadFile = File(...),
-    start: Optional[str] = Form(None),
-    end: Optional[str] = Form(None),
-    audio_format: str = Form("mp3"),
-    bitrate: str = Form("192"),
-):
-    tmp_dir = tempfile.mkdtemp(prefix="tool_aud_")
     try:
-        start_sec = parse_time_to_seconds(start)
-        end_sec = parse_time_to_seconds(end)
-        if start_sec is not None and end_sec is not None and end_sec <= start_sec:
-            raise HTTPException(status_code=400, detail="زمان پایان باید بزرگ‌تر از زمان شروع باشد.")
+        info = await asyncio.to_thread(_extract_info_sync, u)
+    except Exception:
+        info = {"title": "ویدیو", "url": u}
 
-        in_ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
-        in_path = os.path.join(tmp_dir, f"input{in_ext}")
-        save_upload_file(file, in_path)
-
-        fmt = "m4a" if audio_format.lower() == "m4a" else "mp3"
-        br = bitrate if bitrate in ("128", "192", "320") else "192"
-        out_path = os.path.join(tmp_dir, f"ringtone.{fmt}")
-
-        cmd = ["ffmpeg", "-y", "-threads", "1"]
-        if start_sec is not None:
-            cmd += ["-ss", str(start_sec)]
-        cmd += ["-i", in_path]
-        if end_sec is not None:
-            cmd += ["-t", str(end_sec - (start_sec or 0.0))]
-        cmd += ["-vn"]
-        if fmt == "mp3":
-            cmd += ["-c:a", "libmp3lame", "-b:a", f"{br}k", out_path]
-            media_type = "audio/mpeg"
-        else:
-            cmd += ["-c:a", "aac", "-b:a", f"{br}k", out_path]
-            media_type = "audio/mp4"
-
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        base_name = os.path.splitext(file.filename or "audio")[0]
-        return FileResponse(
-            path=out_path,
-            media_type=media_type,
-            headers=build_attachment_headers(f"{base_name}_audio", f".{fmt}", "audio"),
-            background=BackgroundTask(shutil.rmtree, tmp_dir, True),
-        )
-    except HTTPException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=f"خطا در استخراج صدا: {str(e)}")
-
-
-@app.post("/api/tools/compress-video")
-def tool_compress_video(
-    file: UploadFile = File(...),
-    level: str = Form("medium"),  # light | medium | strong
-    mute: bool = Form(False),
-    start: Optional[str] = Form(None),
-    end: Optional[str] = Form(None),
-):
-    tmp_dir = tempfile.mkdtemp(prefix="tool_cmp_")
+    transcript = ""
     try:
-        start_sec = parse_time_to_seconds(start)
-        end_sec = parse_time_to_seconds(end)
-        if start_sec is not None and end_sec is not None and end_sec <= start_sec:
-            raise HTTPException(status_code=400, detail="زمان پایان باید بزرگ‌تر از زمان شروع باشد.")
+        srt_text, _ = await asyncio.to_thread(_fetch_srt_sync, u, "fa")
+        transcript = _srt_to_plain_text(srt_text)
+    except Exception:
+        try:
+            srt_text, _ = await asyncio.to_thread(_fetch_srt_sync, u, "en")
+            transcript = _srt_to_plain_text(srt_text)
+        except Exception:
+            transcript = ""
 
-        in_ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
-        in_path = os.path.join(tmp_dir, f"input{in_ext}")
-        save_upload_file(file, in_path)
+    if req.task == "transcript":
+        if not transcript:
+            raise HTTPException(status_code=404, detail="متن زیرنویس برای این ویدیو در دسترس نیست.")
+        meta = register_temp_bytes(transcript.encode("utf-8-sig"), safe_filename(f"{info.get('title', 'transcript')}.txt"), "text/plain")
+        return {"ok": True, "answer": transcript[:8000], "file": meta}
 
-        out_path = os.path.join(tmp_dir, "compressed.mp4")
-        crf_map = {"light": "25", "medium": "29", "strong": "34"}
-        crf = crf_map.get(level, "29")
+    context_text = (
+        f"عنوان ویدیو: {info.get('title', '')}\n"
+        f"کانال: {info.get('uploader', '')}\n"
+        f"مدت: {info.get('duration_text', '')}\n\n"
+        f"متن زیرنویس/گفتار ویدیو:\n{transcript[:24000] if transcript else '(زیرنویس یافت نشد؛ بر اساس عنوان و اطلاعات ویدیو پاسخ بده و اشاره کن که زیرنویس موجود نبود.)'}"
+    )
 
-        cmd = ["ffmpeg", "-y", "-threads", "1"]
-        if start_sec is not None:
-            cmd += ["-ss", str(start_sec)]
-        cmd += ["-i", in_path]
-        if end_sec is not None:
-            cmd += ["-t", str(end_sec - (start_sec or 0.0))]
+    prompts = {
+        "summary": "این ویدیو را به فارسی روان، شفاف و ساختاریافته خلاصه کن: ابتدا یک پاراگراف کوتاه از ایده اصلی و سپس ۵ تا ۸ نکته کلیدی بولت‌دار بنویس.",
+        "chapters": "بر اساس متن ویدیو، یک فهرست فصل‌بندی منظم با عنوان‌های فارسی دقیق و خلاصه هر بخش بساز.",
+        "notes": "محتوای این ویدیو را تبدیل به یک جزوه آموزشی تمیز، نکته‌برداری‌شده و قابل مرور به زبان فارسی کن.",
+        "qa": f"تاریخچه گفتگوی قبلی:\n{json.dumps(req.history[-6:], ensure_ascii=False)}\n\nسوال جدید کاربر: {req.question or 'درباره این ویدیو توضیح بده'}",
+    }
+    instruction = prompts.get(req.task, prompts["summary"])
+    system = "تو دستیار هوشمند تحلیل ویدیو هستی. پاسخ‌هایت دقیق، کاربردی و به فارسی روان است."
 
-        if level == "strong":
-            cmd += ["-vf", "scale='min(720,iw)':-2"]
-
-        cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", crf, "-movflags", "+faststart"]
-        if mute:
-            cmd += ["-an"]
-        else:
-            cmd += ["-c:a", "aac", "-b:a", "96k"]
-        cmd.append(out_path)
-
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        base_name = os.path.splitext(file.filename or "video")[0]
-        tag = "_muted" if mute else "_compressed"
-        return FileResponse(
-            path=out_path,
-            media_type="video/mp4",
-            headers=build_attachment_headers(f"{base_name}{tag}", ".mp4", "compressed"),
-            background=BackgroundTask(shutil.rmtree, tmp_dir, True),
-        )
-    except HTTPException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=f"خطا در فشرده‌سازی ویدیو: {str(e)}")
-
-
-@app.post("/api/tools/video-to-gif")
-def tool_video_to_gif(
-    file: UploadFile = File(...),
-    start: Optional[str] = Form("0"),
-    end: Optional[str] = Form("10"),
-    fps: int = Form(10),
-    width: int = Form(420),
-):
-    tmp_dir = tempfile.mkdtemp(prefix="tool_gif_")
     try:
-        start_sec = parse_time_to_seconds(start) or 0.0
-        end_sec = parse_time_to_seconds(end)
-        dur = 10.0 if end_sec is None else max(1.0, min(15.0, end_sec - start_sec))
-        clean_fps = max(5, min(15, fps))
-        clean_width = max(240, min(600, width))
-
-        in_ext = os.path.splitext(file.filename or "video.mp4")[1] or ".mp4"
-        in_path = os.path.join(tmp_dir, f"input{in_ext}")
-        save_upload_file(file, in_path)
-
-        out_path = os.path.join(tmp_dir, "output.gif")
-        cmd = [
-            "ffmpeg", "-y", "-threads", "1",
-            "-ss", str(start_sec), "-t", str(dur), "-i", in_path,
-            "-vf", f"fps={clean_fps},scale={clean_width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
-            out_path,
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        base_name = os.path.splitext(file.filename or "animation")[0]
-        return FileResponse(
-            path=out_path,
-            media_type="image/gif",
-            headers=build_attachment_headers(f"{base_name}_gif", ".gif", "animation"),
-            background=BackgroundTask(shutil.rmtree, tmp_dir, True),
-        )
-    except HTTPException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
+        answer = await asyncio.to_thread(_gemini_generate_sync, req.api_key, f"{instruction}\n\n---\n{context_text}", system)
+        return {"ok": True, "answer": answer, "has_transcript": bool(transcript)}
     except Exception as e:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail=f"خطا در ساخت GIF: {str(e)}")
+        raise HTTPException(status_code=502, detail=str(e)[:260])
